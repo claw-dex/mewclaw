@@ -3,11 +3,15 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Usage: push_submodules.sh [SUBMODULE...]   (default: the v1 submodules)
 SUBMODULES=(
   "v1/codasst"
   "v1/engagius"
   "v1/proximate"
 )
+if [ $# -gt 0 ]; then
+  SUBMODULES=("$@")
+fi
 
 for sub in "${SUBMODULES[@]}"; do
   dir="$REPO_ROOT/$sub"

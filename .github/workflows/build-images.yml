@@ -26,8 +26,14 @@ jobs:
             agent_dna: v1/base
             image: ghcr.io/claw-dex/base
           - agent: codasst
+            agent_dna: v2/codasst
+            image: ghcr.io/claw-dex/codasst
+          # Legacy v1 build of codasst. An entry with legacy_tag is only ever
+          # pushed under that tag, never as latest or a version tag.
+          - agent: codasst-v1
             agent_dna: v1/codasst
             image: ghcr.io/claw-dex/codasst
+            legacy_tag: v1
           - agent: engagius
             agent_dna: v1/engagius
             image: ghcr.io/claw-dex/engagius
@@ -65,9 +71,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ matrix.image }}
+          flavor: |
+            latest=false
           tags: |
-            type=raw,value=latest
-            type=semver,pattern={{raw}}
+            type=raw,value=${{ matrix.legacy_tag || 'latest' }}
+            type=semver,pattern={{raw}},enable=${{ !matrix.legacy_tag }}
 
       - name: Generate image tags (workflow_dispatch)
         id: meta_dispatch
@@ -76,7 +84,7 @@ jobs:
         with:
           images: ${{ matrix.image }}
           tags: |
-            type=raw,value=${{ inputs.image_tag }}
+            type=raw,value=${{ matrix.legacy_tag || inputs.image_tag }}
 
       - name: Build and push
         uses: docker/build-push-action@v6

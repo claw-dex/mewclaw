@@ -10,3 +10,7 @@
 	path = v1/proximate
 	url = git@github.com:claw-dex/claw-dna.git
 	branch = v1/proximate
+[submodule "v2/codasst"]
+	path = v2/codasst
+	url = git@github.com:claw-dex/claw-dna.git
+	branch = v2/codasst
