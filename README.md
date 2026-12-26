@@ -12,7 +12,8 @@ MewClaw is a lightweight alternative to OpenClaw that runs in containers for sec
 │    ├── Caddy (port 8080, gateway)       │
 │    └── Streamlit (port 8081, /app/)     │
 │                                         │
-│  Heartbeat (docker exec, ephemeral):    │
+│  Heartbeat (cron, every 15 min):        │
+│    run_heartbeat.sh → heartbeat.sh      │
 │    - Claude Code CLI in YOLO mode       │
 │    - Reads memory → works → writes state│
 │    - Exits after each cycle             │
@@ -21,8 +22,8 @@ MewClaw is a lightweight alternative to OpenClaw that runs in containers for sec
 │    /agent/ — memory, web, workspace     │
 └─────────────────────────────────────────┘
          ▲                    ▲
-         │ docker exec        │ docker commit
-         │ (every 15 min)     │ (every 8 hrs)
+         │ install, check,    │ docker commit
+         │ repair, rescue     │ (every 8 hrs)
     ┌────┴────────────────────┴────┐
     │  orchestrator.sh (on host)   │
     └──────────────────────────────┘
@@ -113,6 +114,14 @@ docker run -d --name myagent -p 8080:8080 \
 ./orchestrator.sh --container myagent2  # specify container name if running multiple agents
 ```
 
+The orchestrator installs a cron job inside the container that runs the heartbeat, so the agent keeps running its cycles when the orchestrator stops. To only install the cron job and exit:
+
+```bash
+./orchestrator.sh --setup
+```
+
+Left running, the orchestrator is the failsafe and takes the snapshots. See [Orchestrator](#orchestrator).
+
 ## Development
 
 For local development — building images from source and running with live bind mounts.
@@ -170,23 +179,89 @@ nohup ./orchestrator.sh --container mewclaw-engagius --agent-sleep > engagius.lo
 nohup ./orchestrator.sh --container mewclaw-proximate --max-evolve 10 > proximate.log 2>&1 & echo $! > orchestrator-proximate.pid
 ```
 
-To stop:
+To stop the orchestrator:
 
 ```bash
 kill $(cat orchestrator.pid)
 ```
 
-## Orchestrator Options
+This stops the failsafe checks and the snapshots. The heartbeat keeps running from cron inside the container. To stop the heartbeat too:
+
+```bash
+./orchestrator.sh --stop-heartbeat
+```
+
+## Orchestrator
+
+### What runs where
+
+| Where | What | Job |
+|-------|------|-----|
+| Container | `/etc/cron.d/mewclaw-heartbeat` | Fires the heartbeat on the `--interval` schedule |
+| Container | `/usr/local/bin/run_heartbeat.sh` | Called by cron: loads the container environment, reads `heartbeat.json`, runs `/agent/heartbeat.sh`, records the result in `/var/lib/mewclaw/` |
+| Container | `/agent/memory/heartbeat.json` | Heartbeat settings the agent may change itself |
+| Host | `orchestrator.sh` | Installs the three items above, then keeps checking and repairing, and takes the snapshots |
+
+Cron only runs on whole minutes, so the shortest interval is 60 seconds. An interval cron cannot express (for example 1000 seconds) is rounded to the nearest minute.
+
+### Options
 
 ```bash
 ./orchestrator.sh                          # defaults: 15min heartbeat, 8hr snapshot
-./orchestrator.sh --interval 60            # heartbeat every 60 seconds
+./orchestrator.sh --interval 300           # heartbeat every 5 minutes
 ./orchestrator.sh --snapshot-interval 7200 # snapshot every 2 hours
+./orchestrator.sh --check-interval 30      # failsafe check every 30 seconds (default: 60)
+./orchestrator.sh --dna-branch v2/codasst  # claw-dna branch used to restore /agent files (default: detected)
+
+# Run once and exit
+./orchestrator.sh --setup                  # install the heartbeat cron job
+./orchestrator.sh --status                 # show cron, last heartbeat and portal state
+./orchestrator.sh --stop-heartbeat         # remove the heartbeat cron job
 ./orchestrator.sh --snapshot               # manual snapshot now
-./orchestrator.sh --agent-sleep            # enable sleep mode (idle cycles run dream prompt instead of evolve between 00:00–08:00 user-local)
-./orchestrator.sh --max-evolve 10          # cap consecutive evolve cycles before skipping (default: 5)
-./orchestrator.sh --agent-sleep --max-dream 3  # cap consecutive dream cycles before skipping (default: 5)
+./orchestrator.sh --setup --pause          # pause the heartbeat (the cron job stays)
+./orchestrator.sh --setup --no-pause       # resume a paused heartbeat
 ```
+
+### Agent settings (`heartbeat.json`)
+
+```json
+{
+  "pause": false,
+  "agent_sleep": false,
+  "max_evolve": 5,
+  "max_dream": 5,
+  "interval_seconds": 900
+}
+```
+
+| Key | Meaning | Option that sets it |
+|-----|---------|---------------------|
+| `pause` | `true`: no heartbeat runs until it is `false` again | `--pause` / `--no-pause` |
+| `agent_sleep` | `true`: idle cycles between 00:00–08:00 (user timezone) run the dream prompt instead of evolve | `--agent-sleep` / `--no-agent-sleep` |
+| `max_evolve` | Consecutive evolve cycles before idle cycles are skipped | `--max-evolve N` |
+| `max_dream` | Consecutive dream cycles before idle cycles are skipped | `--max-dream N` |
+| `agent_timeout` | Optional. Seconds one cycle may run (default 1800, minimum 300) | — |
+| `interval_seconds` | The heartbeat interval. Set by the orchestrator; changing it in the file does nothing | `--interval N` |
+
+The agent can edit this file to tune its own heartbeat; values are read before every heartbeat. An option given on the command line overwrites the value in the file when the orchestrator starts. Without the option, the value in the file is kept.
+
+**Pause:** the agent can pause its own heartbeat with `"pause": true`. While paused, cron starts no cycle, so the agent does not wake up to resume by itself. Resume it with `./orchestrator.sh --setup --no-pause`, by editing the file, or let the agent set it back in a cycle started another way (for example the Telegram `/heartbeat` command). The orchestrator does not start heartbeats for a paused agent; it still repairs the setup, watches the portal and takes snapshots.
+
+### Failsafe
+
+While it runs, the orchestrator checks the container every `--check-interval` seconds:
+
+| Problem | What the orchestrator does |
+|---------|----------------------------|
+| cron not installed or not running | Installs it (`apt-get`) and starts it |
+| Cron entry or `run_heartbeat.sh` missing or changed, or interval changed | Writes them again |
+| `heartbeat.json` missing or not valid JSON | Creates it again with defaults (a broken file is kept as `heartbeat.json.invalid`) |
+| `heartbeat.sh` or other core files missing from `/agent` | Restores them from the local git clone in `/agent`, or from the claw-dna branch on GitHub. Existing files are never overwritten |
+| A heartbeat fails | Runs the agent with a fresh `agent.sh` and the error output to fix the cause (stops after 3 failed rescues in a row) |
+| No heartbeat started for more than two intervals | Starts one directly |
+| Portal (Caddy 8080 or portal 8081) down for 5 checks | Step by step: starts a heartbeat so the agent heals itself, then restarts the container, then runs the agent rescue |
+
+Snapshots (`docker commit`) are taken every `--snapshot-interval` and only while the orchestrator runs. Automatic snapshots older than 48 hours are removed.
 
 ## Cloudflare Tunnel (External Access)
 
@@ -351,7 +426,7 @@ The bridge auto-discovers your chat ID from your first message — no manual con
 ```
 mewclaw/
 ├── Dockerfile          # Seed image definition
-├── orchestrator.sh     # Host-side heartbeat loop & snapshot manager
+├── orchestrator.sh     # Host-side heartbeat installer, failsafe & snapshot manager
 ├── docker-compose.yml  # Development mode with volume mounts
 ├── README.md
 ├── v1/                 # Agent base state (DNA) 
@@ -381,4 +456,4 @@ Each heartbeat, the agent runs the following steps (implemented in `heartbeat.sh
 5. **Last N consecutive cycles were all evolve** → skip cycle (prevents evolve loop)
 6. **Everything healthy, no tasks** → `evolve.md` (self-improve)
 
-The agent also supports **sleep mode** (via `--agent-sleep` flag): between 20:00–08:00 in the user's timezone, the idle prompt becomes `dream.md` (nightly reflection/consolidation) instead of `evolve.md`. Outside that window, idle cycles still use `evolve.md` even with `--agent-sleep` set. The consecutive-idle cap is `--max-evolve` (default 5) for evolve and `--max-dream` (default 5) for dream.
+The agent also supports **sleep mode** (`agent_sleep` in `heartbeat.json`, set with the `--agent-sleep` flag): between 00:00–08:00 in the user's timezone, the idle prompt becomes `dream.md` (nightly reflection/consolidation) instead of `evolve.md`. Outside that window, idle cycles still use `evolve.md` even with `--agent-sleep` set. The consecutive-idle cap is `--max-evolve` (default 5) for evolve and `--max-dream` (default 5) for dream.

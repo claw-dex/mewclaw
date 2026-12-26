@@ -35,6 +35,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # Process & network diagnostics (for self-heal)
     procps \
     net-tools \
+    # Cron (fires the heartbeat that orchestrator.sh installs)
+    cron \
     # Python (for web server + agent workspace)
     python3 \
     # Text processing (useful for the agent)
